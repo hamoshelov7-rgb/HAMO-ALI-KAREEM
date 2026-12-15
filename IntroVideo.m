@@ -30,6 +30,7 @@ static AVPlayerLayer *gIntroPlayerLayer = nil;
 static id gEndObserver = nil;
 static NSTimer *gKeepPlayingTimer = nil;
 static BOOL gIsPlayingIntro = NO;
+static BOOL gIsFadingOut = NO;
 static BOOL gShouldPlayOnActive = YES;
 
 static void CleanupIntroOverlay(void) {
@@ -54,9 +55,15 @@ static void CleanupIntroOverlay(void) {
         gIntroWindow = nil;
     }
     gIsPlayingIntro = NO;
+    gIsFadingOut = NO;
 }
 
 static void FadeOutAndCleanupIntro(void) {
+    if (gIsFadingOut) {
+        return;
+    }
+    gIsFadingOut = YES;
+
     if (gKeepPlayingTimer) {
         [gKeepPlayingTimer invalidate];
         gKeepPlayingTimer = nil;
@@ -65,6 +72,7 @@ static void FadeOutAndCleanupIntro(void) {
         CleanupIntroOverlay();
         return;
     }
+
     // تأثير Fade Out فقط بعد انتهاء الفيديو بالكامل
     [UIView animateWithDuration:0.6
                           delay:0.0
@@ -77,43 +85,24 @@ static void FadeOutAndCleanupIntro(void) {
     }];
 }
 
-static UIWindow *CreateOverlayWindow(void) {
-    UIWindow *window = nil;
-    if (@available(iOS 13.0, *)) {
-        UIWindowScene *fallbackScene = nil;
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if ([scene isKindOfClass:[UIWindowScene class]]) {
-                UIWindowScene *ws = (UIWindowScene *)scene;
-                if (!fallbackScene) {
-                    fallbackScene = ws;
-                }
-                if (ws.activationState == UISceneActivationStateForegroundActive ||
-                    ws.activationState == UISceneActivationStateForegroundInactive) {
-                    window = [[UIWindow alloc] initWithWindowScene:ws];
-                    break;
-                }
+static UIWindowScene *FindActiveWindowScene(void) API_AVAILABLE(ios(13.0)) {
+    UIWindowScene *fallbackScene = nil;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            if (!fallbackScene) {
+                fallbackScene = ws;
+            }
+            if (ws.activationState == UISceneActivationStateForegroundActive ||
+                ws.activationState == UISceneActivationStateForegroundInactive) {
+                return ws;
             }
         }
-        if (!window && fallbackScene) {
-            window = [[UIWindow alloc] initWithWindowScene:fallbackScene];
-        }
     }
-    if (!window) {
-        window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    }
-
-    window.frame = [UIScreen mainScreen].bounds;
-    window.backgroundColor = [UIColor blackColor];
-    window.windowLevel = 100000.0; // فوق كل نوافذ التطبيق
-    window.userInteractionEnabled = YES;
-    window.alpha = 1.0; // بدون Fade In (يظهر فوراً)
-
-    IntroOverlayViewController *rootVC = [[IntroOverlayViewController alloc] init];
-    window.rootViewController = rootVC;
-    return window;
+    return fallbackScene;
 }
 
-static void PlayIntroVideo(void) {
+static void PlayIntroVideoWithRetry(NSInteger attempt) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gIsPlayingIntro) {
             return;
@@ -124,7 +113,27 @@ static void PlayIntroVideo(void) {
             return;
         }
 
+        UIWindow *window = nil;
+        if (@available(iOS 13.0, *)) {
+            UIWindowScene *ws = FindActiveWindowScene();
+            if (!ws) {
+                // انتظار جاهزية الـ WindowScene عند الإقلاع
+                if (attempt < 15) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        PlayIntroVideoWithRetry(attempt + 1);
+                    });
+                }
+                return;
+            }
+            window = [[UIWindow alloc] initWithWindowScene:ws];
+            window.frame = ws.coordinateSpace.bounds;
+        } else {
+            window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        }
+
         gIsPlayingIntro = YES;
+        gIsFadingOut = NO;
 
         NSError *audioError = nil;
         [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
@@ -132,8 +141,14 @@ static void PlayIntroVideo(void) {
                                                error:&audioError];
         [[AVAudioSession sharedInstance] setActive:YES error:&audioError];
 
-        gIntroWindow = CreateOverlayWindow();
-        IntroOverlayViewController *vc = (IntroOverlayViewController *)gIntroWindow.rootViewController;
+        window.backgroundColor = [UIColor blackColor];
+        window.windowLevel = UIWindowLevelAlert + 100.0;
+        window.userInteractionEnabled = YES;
+        window.alpha = 1.0; // يظهر فوراً بدون Fade In
+
+        IntroOverlayViewController *vc = [[IntroOverlayViewController alloc] init];
+        window.rootViewController = vc;
+        gIntroWindow = window;
 
         AVPlayerItem *playerItem = [AVPlayerItem playerItemWithURL:videoURL];
         gIntroPlayer = [AVPlayer playerWithPlayerItem:playerItem];
@@ -146,8 +161,7 @@ static void PlayIntroVideo(void) {
         vc.playerLayer = gIntroPlayerLayer;
         [vc.view.layer addSublayer:gIntroPlayerLayer];
 
-        // إظهار النافذة بدون سرقة الـ KeyWindow من التطبيق
-        gIntroWindow.hidden = NO;
+        [gIntroWindow makeKeyAndVisible];
 
         gEndObserver = [[NSNotificationCenter defaultCenter]
             addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
@@ -157,13 +171,17 @@ static void PlayIntroVideo(void) {
             FadeOutAndCleanupIntro();
         }];
 
-        // ضمان استمرار التشغيل إذا حاول التطبيق إيقاف الصوت عند الإقلاع
-        gKeepPlayingTimer = [NSTimer scheduledTimerWithTimeInterval:0.1
+        // ضمان بقاء الفيديو في الواجهة وتشغيله حتى يكتمل
+        gKeepPlayingTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
                                                             repeats:YES
                                                               block:^(NSTimer *timer) {
-            if (!gIsPlayingIntro || !gIntroPlayer) {
+            if (!gIsPlayingIntro || gIsFadingOut || !gIntroPlayer || !gIntroWindow) {
                 [timer invalidate];
                 return;
+            }
+            if (gIntroWindow.hidden || gIntroWindow.alpha < 1.0) {
+                gIntroWindow.alpha = 1.0;
+                [gIntroWindow makeKeyAndVisible];
             }
             if (gIntroPlayer.rate == 0.0) {
                 [gIntroPlayer play];
@@ -178,23 +196,37 @@ __attribute__((constructor))
 static void InitIntroVideoDylib(void) {
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
 
-    // عند فتح التطبيق أو الرجوع إليه بعد الخروج
+    void (^onActive)(NSNotification *) = ^(NSNotification *note) {
+        if (gShouldPlayOnActive) {
+            gShouldPlayOnActive = NO;
+            PlayIntroVideoWithRetry(0);
+        }
+    };
+
+    void (^onBackground)(NSNotification *) = ^(NSNotification *note) {
+        CleanupIntroOverlay();
+        gShouldPlayOnActive = YES;
+    };
+
     [center addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) {
-        if (gShouldPlayOnActive) {
-            gShouldPlayOnActive = NO;
-            PlayIntroVideo();
-        }
-    }];
+                    usingBlock:onActive];
 
-    // عند الخروج من التطبيق للخلفية، نجهّز التشغيل للمرة القادمة
     [center addObserverForName:UIApplicationDidEnterBackgroundNotification
                         object:nil
                          queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) {
-        CleanupIntroOverlay();
-        gShouldPlayOnActive = YES;
-    }];
+                    usingBlock:onBackground];
+
+    if (@available(iOS 13.0, *)) {
+        [center addObserverForName:UISceneDidActivateNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:onActive];
+
+        [center addObserverForName:UISceneDidEnterBackgroundNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:onBackground];
+    }
 }
