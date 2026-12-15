@@ -1,0 +1,27 @@
+name: Build IntroVideo Dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile IntroVideo.dylib (arm64)
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -shared -fobjc-arc \
+            -miphoneos-version-min=13.0 \
+            -framework UIKit -framework AVFoundation -framework Foundation \
+            IntroVideo.m -o IntroVideo.dylib
+          codesign -f -s - IntroVideo.dylib
+
+      - name: Upload IntroVideo.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IntroVideo-dylib
+          path: IntroVideo.dylib
